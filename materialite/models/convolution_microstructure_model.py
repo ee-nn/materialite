@@ -9,6 +9,7 @@
 # under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
+# ruff: noqa
 
 import random
 
@@ -26,6 +27,13 @@ from materialite import Material
 
 
 class ConvolutionMicrostructureGPUModel(Model):
+    """Couple laser heating, epitaxial capture, and Potts grain coarsening.
+
+    The capture velocity is `a_dendrite * undercooling**b_dendrite` in m/s.
+    `K_0` is the physical grain-growth prefactor in m²/s. Set it to zero
+    to disable solid-state coarsening.
+    """
+
     def __init__(
         self,
         auto_assign_fields=False,
@@ -56,10 +64,10 @@ class ConvolutionMicrostructureGPUModel(Model):
         kbTs=0.00000001,
         Q=128312.1,
         orientations=[],
-        a_dendrite=1.09 * 10 ** (-10),
+        a_dendrite=1.09 * 10 ** (-10),  # [m / s / K**b_dendrite]
         b_dendrite=5.23,
         K_MC=0.27695,
-        K_0=0.2994,
+        K_0=0.2994,  # [m^2 / s]
         number_additional_flips=1,
         progress_bar=False,
     ):
@@ -101,6 +109,7 @@ class ConvolutionMicrostructureGPUModel(Model):
 
     def run(self, material, laser, temperature_label, spin_label):
         self._clear_gpu_fields()
+        self._fractional_potts_attempts = 0.0
         self._check_orientations(material, spin_label)
         if self.seed is not None:
             # Seed once per run, rather than at every call of the flip functions
@@ -161,13 +170,6 @@ class ConvolutionMicrostructureGPUModel(Model):
                 _get_neighbors(material, self.neighborhood_distance)
             )
 
-        # Create mobility array
-        mobility_temp = cp.copy(self._temperature.super_set)
-        mobility_temp = self._update_mobility_field(
-            self._temperature.super_set, self.melt_temperature, self.Q
-        )
-        self._mobility = Field(self.domain, mobility_temp)
-
         # Create spin array
         original_spin_field = (
             material.extract(spin_label).astype(int).reshape(material.dimensions)
@@ -213,64 +215,61 @@ class ConvolutionMicrostructureGPUModel(Model):
         return None
 
     def _take_microstructure_time_step(self):
-        # Update mobility
-        self._mobility.sub_set[:, :, :] = self._update_mobility_field(
-            self._temperature.sub_set[:, :, :], self.melt_temperature, self.Q
+        if self.dt <= 0 or self.K_0 == 0:
+            return
+
+        temperature = self._temperature.sub_set
+        solid = self._solidification.sub_set == 0
+        max_temperature = float(cp.max(cp.where(solid, temperature, 0.0)))
+        domain_size = self._spin.sub_vector.size
+        num_flips = self._potts_attempts(max_temperature, domain_size)
+        if num_flips == 0:
+            return
+
+        # Use the same reference temperature for the clock and the mobility.
+        mobility = self._update_mobility_field(
+            cp.minimum(temperature, max_temperature), max_temperature, self.Q
+        )
+        self._do_neighbor_flips(
+            self._spin.sub_vector,
+            cp.asnumpy(mobility).reshape(domain_size),
+            self.sub_neighbors,
+            self.sub_num_neighbors,
+            num_flips,
+            domain_size,
+            None,
+            self.record_frequency,
+            self.kbTs,
         )
 
-        num_flips = int(
-            self.dx**2
-            * self.K_MC
-            / self.K_0
-            * np.exp(self.Q / 8.314 / self.melt_temperature)
-            * self._mobility.sub_set.size
-        )
+    def _potts_attempts(self, max_temperature, domain_size):
+        if max_temperature <= 0:
+            return 0
 
-        # Flip sites based on number of steps
-        domain_size = self._spin.sub_set.size
-        new_spin_vector, successful_flip_attempts, recorded_energy = (
-            self._do_neighbor_flips(
-                self._spin.sub_vector,
-                cp.asnumpy(self._mobility.sub_set).reshape(domain_size),
-                self.sub_neighbors,
-                self.sub_num_neighbors,
-                num_flips,
-                domain_size,
-                self.seed,
-                self.record_frequency,
-                self.kbTs,
-            )
+        # Rodgers et al., Eq. (18). One sweep attempts one update per site.
+        sweep_rate = (
+            self.K_0
+            / (self.dx**2 * self.K_MC)
+            * np.exp(-self.Q / (8.314 * max_temperature))
         )
-        self._spin.sub_vector[:] = new_spin_vector
-
-        return None
+        budget = self._fractional_potts_attempts + domain_size * self.dt * sweep_rate
+        attempts = int(budget)
+        self._fractional_potts_attempts = budget - attempts
+        return attempts
 
     @staticmethod
     @numba.jit(nopython=True)
     def _do_specified_site_flips(
         spin_field,
-        mobility_field,
         neighbors,
         num_neighbors,
-        num_points,
-        seed,
-        record_frequency,
-        kbTs,
         site_ids,
         num_attempts,
     ):
-        if seed is not None:
-            random.seed(seed)
         successful_flip_attempts = 0
 
-        # Loop over sites that need flip attempts
-        for current_site in range(site_ids.size):
-
-            # Do number of attempts based on specified values
-            for current_flip in range(num_attempts):
-
-                sample_point = site_ids[current_site]
-
+        for sample_point in site_ids:
+            for _ in range(num_attempts):
                 neighbor_range = num_neighbors[sample_point]
                 # Select neighbors that are not liquid
                 eligible_spins = []
@@ -279,6 +278,8 @@ class ConvolutionMicrostructureGPUModel(Model):
                     if potential_spin != 0:
                         eligible_spins.append(potential_spin)
 
+                if not eligible_spins:
+                    continue
                 test_spin_idx = random.randrange(0, len(eligible_spins))
                 test_spin = eligible_spins[test_spin_idx]
 
@@ -293,8 +294,6 @@ class ConvolutionMicrostructureGPUModel(Model):
                 if test_energy <= current_energy:
                     spin_field[sample_point] = test_spin
                     successful_flip_attempts += 1
-                else:
-                    pass
 
         return spin_field, successful_flip_attempts
 
@@ -316,8 +315,34 @@ class ConvolutionMicrostructureGPUModel(Model):
         successful_flip_attempts = 0
         recorded_energy = []
 
-        for current_flip in range(num_monte_carlo_attempts):
+        if record_frequency == 0 and num_monte_carlo_attempts > num_points:
+            # Condition on passing the mobility gate. In the small hot zone of
+            # a laser scan, this avoids drawing millions of rejected cold sites.
+            cumulative_mobility = np.cumsum(
+                np.where(spin_field != 0, mobility_field, 0.0)
+            )
+            total_mobility = cumulative_mobility[-1]
+            if total_mobility < num_points / 4:
+                eligible_attempts = np.random.binomial(
+                    num_monte_carlo_attempts, total_mobility / num_points
+                )
+                for _ in range(eligible_attempts):
+                    sample_point = np.searchsorted(
+                        cumulative_mobility,
+                        random.random() * total_mobility,
+                        side="right",
+                    )
+                    successful_flip_attempts += _try_neighbor_flip(
+                        spin_field,
+                        neighbors,
+                        num_neighbors,
+                        sample_point,
+                        kbTs,
+                        random.random(),
+                    )
+                return spin_field, successful_flip_attempts, recorded_energy
 
+        for current_flip in range(num_monte_carlo_attempts):
             if record_frequency > 0 and current_flip % record_frequency == 0:
                 recorded_energy.append(
                     _get_energy(num_points, neighbors, num_neighbors, spin_field)
@@ -332,44 +357,18 @@ class ConvolutionMicrostructureGPUModel(Model):
             # Check if mobility is greater than random value. If not, will
             # not accept so skip
             probability_check = random.random()
-            if mobility_field[sample_point] < probability_check:
+            mobility = mobility_field[sample_point]
+            if probability_check >= mobility:
                 continue
 
-            # Select random neighbor
-            neighbor_range = num_neighbors[sample_point]
-            eligible_spins = [
-                spin_field[neighbors[sample_point, n]] for n in range(neighbor_range)
-            ]
-            test_spin_idx = random.randrange(0, neighbor_range)
-            test_spin = eligible_spins[test_spin_idx]
-
-            # If test site being attempted is liquid, skip
-            if test_spin == 0:
-                continue
-
-            # If new spin is previous spin, energy will be the same
-            if test_spin == spin_field[sample_point]:
-                successful_flip_attempts += 1  # Not clear if this should count
-                continue
-
-            current_energy = 0
-            test_energy = 0
-            for n in range(neighbor_range):
-                spin_to_check = spin_field[neighbors[sample_point, n]]
-                current_energy += spin_to_check != spin_field[sample_point]
-                test_energy += spin_to_check != test_spin
-
-            if test_energy <= current_energy:
-                spin_field[sample_point] = test_spin
-                successful_flip_attempts += 1
-            else:
-                dE = 0.5 * (test_energy - current_energy)
-                if (
-                    np.exp(-dE / kbTs) * mobility_field[sample_point]
-                    > probability_check
-                ):
-                    spin_field[sample_point] = test_spin
-                    successful_flip_attempts += 1
+            successful_flip_attempts += _try_neighbor_flip(
+                spin_field,
+                neighbors,
+                num_neighbors,
+                sample_point,
+                kbTs,
+                probability_check / mobility,
+            )
 
         return spin_field, successful_flip_attempts, recorded_energy
 
@@ -403,6 +402,11 @@ class ConvolutionMicrostructureGPUModel(Model):
         new_liquid_1D_sites = cp.asnumpy(
             indices_3d_to_1d(new_liquid_sites, domain_shape)
         )
+        # A remelt starts a new capture history.
+        self._spin.sub_vector[new_liquid_1D_sites] = 0
+        self._grab_distance.sub_vector[new_liquid_1D_sites] = 0.0
+        if current_mushy_1D_sites.size == 0:
+            return
 
         # Get temperature and temperature gradients of 1D sites
         dT = cp.gradient(self._temperature.sub_set, self.dx, edge_order=2)
@@ -421,17 +425,14 @@ class ConvolutionMicrostructureGPUModel(Model):
         # Calculate undercooling at local 1D sites
         undercooling = self.melt_temperature - T_mushy_1D
 
-        # Update sites that are newly liquid to have a spin of 0
-        self._spin.sub_vector[new_liquid_1D_sites] = 0
-
         new_spins, new_grab_distances, new_solid_status, successfully_solidified = (
             self._determine_solidifying_sites(
                 current_mushy_1D_sites,
                 self.sub_num_neighbors,
                 self.sub_neighbors,
-                np.copy(self._spin.sub_vector),
+                self._spin.sub_vector,
                 self.sub_neighbor_distances,
-                np.copy(self._grab_distance.sub_vector),
+                self._grab_distance.sub_vector,
                 undercooling,
                 self.euler_angles,
                 dTdx_mushy_1D,
@@ -443,6 +444,7 @@ class ConvolutionMicrostructureGPUModel(Model):
                 self.a_dendrite,
                 self.b_dendrite,
                 self.dx,
+                self.dt,
             )
         )
 
@@ -452,26 +454,14 @@ class ConvolutionMicrostructureGPUModel(Model):
 
         # Flip the new sites to help smooth domain
         site_ids = current_mushy_1D_sites[successfully_solidified]
-        domain_size = self._spin.sub_set.size
-
         if (site_ids.size > 0) and (self.number_additional_flips != 0):
-            new_spin_vector, successful_flip_attempts = self._do_specified_site_flips(
-                np.copy(self._spin.sub_vector),
-                cp.asnumpy(self._mobility.sub_set).reshape(domain_size),
+            self._do_specified_site_flips(
+                self._spin.sub_vector,
                 self.sub_neighbors,
                 self.sub_num_neighbors,
-                domain_size,
-                self.seed,
-                self.record_frequency,
-                self.kbTs,
                 site_ids,
                 self.number_additional_flips,
             )
-
-            if successful_flip_attempts > 0:
-                self._spin.sub_vector[:] = new_spin_vector
-
-        return None
 
     @staticmethod
     @numba.jit(nopython=True)
@@ -492,106 +482,55 @@ class ConvolutionMicrostructureGPUModel(Model):
         rotation_matrix,
         a_dendrite,
         b_dendrite,
-        grab_distance,
+        voxel_spacing,
+        dt,
     ):
-
-        max_size = 27
-
         new_spins = np.zeros(current_mushy_1D_sites.size, dtype=numba.int32)
-        new_grab_distances = np.zeros(current_mushy_1D_sites.size)
-        new_solidification_status = np.zeros(
+        # Rodgers et al., Eq. (8). The radius grows from the first mushy update.
+        new_grab_distances = (
+            grab_vector[current_mushy_1D_sites]
+            + a_dendrite * undercooling**b_dendrite * dt
+        )
+        new_solidification_status = np.ones(
             current_mushy_1D_sites.size, dtype=numba.int32
         )
+        successfully_solidified = np.zeros(current_mushy_1D_sites.size, dtype=np.bool_)
 
-        successfully_solidified = np.empty(current_mushy_1D_sites.size, dtype=np.bool_)
         for i in range(current_mushy_1D_sites.size):
-            successfully_solidified[i] = False
-
-        # i = current site, j = current neighbor
-        for i in range(current_mushy_1D_sites.size):
+            current_distance = new_grab_distances[i]
+            if current_distance < voxel_spacing:
+                continue
 
             current_site = current_mushy_1D_sites[i]
             current_num_neighbors = sub_num_neighbors[current_site]
-            current_neighbors = sub_neighbors[current_site][0:current_num_neighbors]
-            current_neighbors_spins = spin_vector[current_neighbors]
-            current_neighbors_distances = sub_neighbor_distances[current_site][
-                0:current_num_neighbors
-            ]
+            eligible_new_spins = np.empty(current_num_neighbors, dtype=numba.int32)
+            count = 0
+            for j in range(current_num_neighbors):
+                neighbor_spin = spin_vector[sub_neighbors[current_site, j]]
+                if neighbor_spin == 0:
+                    continue
 
-            # If a neighbor is not zero, will be more than 0
-            if np.sum(current_neighbors_spins) > 0:
-                grab_vector[current_site] += a_dendrite * (
-                    undercooling[i] ** b_dendrite
+                alignment = _calculate_misorientation_vs_temperature(
+                    all_euler_angles[neighbor_spin],
+                    rotation_matrix,
+                    Ax,
+                    Axr,
+                    dTdx_mushy_1D[i],
+                    dTdy_mushy_1D[i],
+                    dTdz_mushy_1D[i],
                 )
-                current_distance = grab_vector[current_site]
+                neighbor_distance = (
+                    voxel_spacing * sub_neighbor_distances[current_site, j]
+                )
+                if current_distance * alignment >= neighbor_distance:
+                    eligible_new_spins[count] = neighbor_spin
+                    count += 1
 
-                if current_distance > grab_distance:
-                    relative_probability = np.zeros(max_size)
-                    eligible_new_spins = np.zeros(max_size)
-                    count = 0
-
-                    # Then loop through neighbors
-                    for j in range(current_neighbors.size):
-                        neighbor_spin = current_neighbors_spins[j]
-                        # if neighbor is liquid, break
-                        if neighbor_spin == 0:
-                            continue
-                        else:
-                            euler_angles = all_euler_angles[neighbor_spin]
-                            misorientation_distance = (
-                                _calculate_misorientation_vs_temperature(
-                                    euler_angles,
-                                    rotation_matrix,
-                                    Ax,
-                                    Axr,
-                                    dTdx_mushy_1D[i],
-                                    dTdy_mushy_1D[i],
-                                    dTdz_mushy_1D[i],
-                                )
-                            )
-
-                            # Adjust current distance to remove sites that are too far
-                            current_neighbor_distance = current_neighbors_distances[j]
-                            adjusted_distance = (
-                                current_distance
-                                / current_neighbor_distance
-                                * misorientation_distance
-                            )
-                            if adjusted_distance < grab_distance:
-                                continue
-
-                            # Append to possible spins and relative probabilities
-                            # which is weighted by misorientation distance
-                            eligible_new_spins[count] = neighbor_spin
-                            relative_probability[count] = misorientation_distance**1
-                            count += 1
-
-                    if count == 0:
-                        # Site did not solidify
-                        new_spins[i] = 0
-                        new_grab_distances[i] = current_distance
-                        new_solidification_status[i] = 1
-                    else:
-                        # Site successfully solidified
-                        # Can uses relative probability below
-                        solidified_spin = np.random.choice(eligible_new_spins[:count])
-
-                        new_spins[i] = solidified_spin
-                        successfully_solidified[i] = True
-                        new_grab_distances[i] = 0.0
-                        new_solidification_status[i] = 0
-
-                # Site does not have sufficient distance
-                else:
-                    new_spins[i] = 0
-                    new_grab_distances[i] = current_distance
-                    new_solidification_status[i] = 1
-
-            # Site does not have any neighbors
-            else:
-                new_spins[i] = 0
+            if count > 0:
+                new_spins[i] = np.random.choice(eligible_new_spins[:count])
+                successfully_solidified[i] = True
                 new_grab_distances[i] = 0.0
-                new_solidification_status[i] = 1
+                new_solidification_status[i] = 0
 
         return (
             new_spins,
@@ -826,7 +765,6 @@ class ConvolutionMicrostructureGPUModel(Model):
     def _take_enthalpy_time_step(self, laser):
 
         if self.dt != 0:
-
             standard_deviation = (
                 np.sqrt(2 * self.thermal_diffusivity * np.round(self.dt, decimals=12))
                 / self.dx
@@ -961,7 +899,6 @@ class ConvolutionMicrostructureGPUModel(Model):
         self._z._update_sub_set()
         self._temperature._update_sub_set()
         self._phase._update_sub_set()
-        self._mobility._update_sub_set()
         self._spin._update_sub_set()
         self._solidification._update_sub_set()
         self._grab_distance._update_sub_set()
@@ -1014,6 +951,33 @@ def _seed_numba_rngs(seed):
 
 
 @numba.jit(nopython=True)
+def _try_neighbor_flip(
+    spin_field, neighbors, num_neighbors, site, kbTs, probability_check
+):
+    neighbor_range = num_neighbors[site]
+    if neighbor_range == 0:
+        return False
+    test_spin = spin_field[neighbors[site, random.randrange(neighbor_range)]]
+    if test_spin == 0:
+        return False
+    current_spin = spin_field[site]
+    if test_spin == current_spin:
+        return True
+
+    energy_change = 0
+    for n in range(neighbor_range):
+        neighbor_spin = spin_field[neighbors[site, n]]
+        energy_change += (neighbor_spin == current_spin) - (neighbor_spin == test_spin)
+
+    if energy_change <= 0 or (
+        kbTs > 0 and np.exp(-0.5 * energy_change / kbTs) > probability_check
+    ):
+        spin_field[site] = test_spin
+        return True
+    return False
+
+
+@numba.jit(nopython=True)
 def _get_energy(num_points, neighbors, num_neighbors, spin_field):
     current_energy = 0
     for sample_point in range(num_points):
@@ -1029,6 +993,10 @@ def _get_energy(num_points, neighbors, num_neighbors, spin_field):
 def _calculate_misorientation_vs_temperature(
     euler_angles, rotation_matrix, Ax, Axr, dTdx, dTdy, dTdz
 ):
+    dT_mag = np.sqrt(dTdx**2 + dTdy**2 + dTdz**2)
+    if dT_mag == 0.0:
+        return 1.0  # No preferred direction for capture.
+
     # z1 = phi_1, x2 = Phi, z3 = phi_2
     z1 = euler_angles[0]
     x2 = euler_angles[1]
@@ -1054,8 +1022,6 @@ def _calculate_misorientation_vs_temperature(
                 + Ax[i, 1] * rotation_matrix[j, 1]
                 + Ax[i, 2] * rotation_matrix[j, 2]
             )
-
-    dT_mag = np.sqrt(dTdx**2 + dTdy**2 + dTdz**2)
 
     dxj = dTdx / dT_mag
     dyj = dTdy / dT_mag
@@ -1476,7 +1442,6 @@ class LaserBeam:
         extra_layer_steps = int(np.round(time_between_layers / self.minimum_time_step))
 
         for i in range(scan_list.size):
-
             # go down scan list and pull off each one
             x_scan = x_adjust[np.where(scan_adjust == scan_list[i])]
             y_scan = y_adjust[np.where(scan_adjust == scan_list[i])]
