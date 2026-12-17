@@ -134,8 +134,8 @@ class SmallStrainFFT(Model):
                 delta_temperature = self.temperature_history.temperature_increment(
                     time, time_increment
                 )
-                thermal_strain_increment = self._constitutive_model.calculate_thermal_strain(
-                    delta_temperature
+                thermal_strain_increment = (
+                    self._constitutive_model.calculate_thermal_strain(delta_temperature)
                 )
                 thermal_strain = old_thermal_strain + thermal_strain_increment
             if time_step_id == 0:
@@ -251,7 +251,9 @@ class SmallStrainFFT(Model):
                 time_step_id += 1
                 time += time_increment
                 if time >= (next_output_time - time_tolerance):
-                    outputs = self._constitutive_model.generate_outputs(output_variables)
+                    outputs = self._constitutive_model.generate_outputs(
+                        output_variables
+                    )
                     outputs.update({"stress": stress, "strain": strain})
                     if self.temperature_history is not None:
                         outputs.update({"thermal_strain": thermal_strain})
@@ -299,8 +301,10 @@ class SmallStrainFFT(Model):
             new_material.state.update(new_state)
 
         return new_material
-    
-    def _get_stress_normalizer(self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id):
+
+    def _get_stress_normalizer(
+        self, mean_von_mises_stress, summed_von_mises_stress, ref_stress, time_step_id
+    ):
         time_avg_von_mises_stress = (
             summed_von_mises_stress + mean_von_mises_stress
         ) / (time_step_id + 1)
@@ -378,7 +382,9 @@ class SmallStrainFFT(Model):
             Nx, Ny, Nz = self._dimensions
             if Nx % 2 == 0 and Ny % 2 == 0 and Nz % 2 == 0:
                 tensor[Nx // 2, Ny // 2, -1, ...] = 0.0
-            tensor = Order4SymmetricTensor(tensor.reshape(np.prod(freq_points), 6, 6), "p")
+            tensor = Order4SymmetricTensor(
+                tensor.reshape(np.prod(freq_points), 6, 6), "p"
+            )
         else:
             A = np.einsum("im, jxyz, lxyz -> xyzijlm", np.eye(3), k, k, optimize=True)
             B = np.einsum(

@@ -32,7 +32,10 @@ class Multiphase:
     def from_material(cls, material, phase_label, phases, constitutive_models):
         phase_indices = material.get_region_indices(region_label=phase_label)
         return cls(
-            phases, constitutive_models, [phase_indices[p] for p in phases], material.num_points
+            phases,
+            constitutive_models,
+            [phase_indices[p] for p in phases],
+            material.num_points,
         )
 
     def initialize(self, orientations):
