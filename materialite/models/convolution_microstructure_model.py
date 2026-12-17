@@ -19,6 +19,10 @@ import matplotlib.pyplot as plt
 import numba
 import numpy as np
 from materialite.models import Model
+from materialite.models._convolution_source import (
+    source_increment,
+    validate_integration,
+)
 from scipy import spatial
 from scipy.interpolate import RegularGridInterpolator
 from tqdm import trange
@@ -28,6 +32,10 @@ from materialite import Material
 
 class ConvolutionMicrostructureGPUModel(Model):
     """Couple laser heating, epitaxial capture, and Potts grain coarsening.
+
+    By default, source_integration="midpoint" diffuses each source increment
+    over half the step. Use "legacy" for end-of-step deposition. Imported
+    paths supply interval samples. Generated scans supply endpoints.
 
     The capture velocity is `a_dendrite * undercooling**b_dendrite` in m/s.
     `K_0` is the physical grain-growth prefactor in m²/s. Set it to zero
@@ -70,7 +78,9 @@ class ConvolutionMicrostructureGPUModel(Model):
         K_0=0.2994,  # [m^2 / s]
         number_additional_flips=1,
         progress_bar=False,
+        source_integration="midpoint",
     ):
+        self.source_integration = validate_integration(source_integration)
         self.save_frequency = save_frequency
         self.auto_assign_fields = auto_assign_fields
         self.initial_temperature = initial_temperature  # [K]
@@ -735,17 +745,9 @@ class ConvolutionMicrostructureGPUModel(Model):
                 / self.dx
             )
 
-            if laser.get_power() > 0.0001:
-                dtemp_beam = (
-                    self.dt
-                    / self.volumetric_specific_heat
-                    * self.power_absorptivity
-                    * laser.heat_input(
-                        self._x.sub_set, self._y.sub_set, self._z.sub_set
-                    )
-                )
-            else:
-                dtemp_beam = 0.0
+            dtemp_beam = source_increment(
+                self, laser, standard_deviation, cupyx.scipy.ndimage.gaussian_filter
+            )
 
             dtemp_diffusion = cupyx.scipy.ndimage.gaussian_filter(
                 self._temperature.sub_set,
@@ -770,17 +772,9 @@ class ConvolutionMicrostructureGPUModel(Model):
                 / self.dx
             )
 
-            if laser.get_power() > 0.0001:
-                dtemp_beam = (
-                    self.dt
-                    / self.volumetric_specific_heat
-                    * self.power_absorptivity
-                    * laser.heat_input(
-                        self._x.sub_set, self._y.sub_set, self._z.sub_set
-                    )
-                )
-            else:
-                dtemp_beam = 0.0
+            dtemp_beam = source_increment(
+                self, laser, standard_deviation, cupyx.scipy.ndimage.gaussian_filter
+            )
 
             dtemp_diffusion = cupyx.scipy.ndimage.gaussian_filter(
                 self._temperature.sub_set,
@@ -1402,6 +1396,7 @@ class LaserBeam:
         self.time = time
         self.beam_power = beam_power
         self.scan_number = scan_number
+        self._generated_endpoints = True
         self.layer_number = layer_number
 
         if adjust_domain:
@@ -1611,6 +1606,7 @@ class LaserBeam:
                 self.time = time
                 self.beam_power = power
                 self.scan_number = scan
+                self._generated_endpoints = False
                 self.layer_number = layer
             else:
                 print("Time does not advance monotonically")
