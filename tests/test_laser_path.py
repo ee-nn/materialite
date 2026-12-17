@@ -142,12 +142,12 @@ def test_get_position_multi_segment():
     # Times spanning both segments
     times = np.array([0.0, 0.01, 0.019, 0.03, 0.04])
     positions = path.get_position(times)
-    
+
     # First segment: 0.0 to 0.02 -> [0, 0, 0] to [0.01, 0, 0]
     assert_allclose(positions[0], [0, 0, 0])  # t=0.0, start of segment 1
     assert_allclose(positions[1], [0.005, 0, 0])  # t=0.01, middle of segment 1
     assert_allclose(positions[2], [0.0095, 0, 0])  # t=0.019, near end of segment 1
-    
+
     # Second segment: 0.02 to 0.04 -> [0.01, 0.001, 0] to [0, 0.001, 0]
     assert_allclose(positions[3], [0.005, 0.001, 0])  # t=0.03, middle of segment 2
     assert_allclose(positions[4], [0, 0.001, 0])  # t=0.04, end of segment 2
@@ -179,7 +179,7 @@ def test_get_position_multi_segment():
 
 def test_get_position_segment_boundaries():
     """Test get_position behavior at segment boundaries.
-    
+
     When segments are consecutive (end time of one = start time of next),
     the position at the boundary should be at the start of the second segment.
     """
@@ -331,7 +331,7 @@ def test_get_scan_indices_multi_segment():
 
 def test_get_scan_indices_segment_boundaries():
     """Test get_scan_indices behavior at segment boundaries.
-    
+
     When segments are consecutive (end time of one = start time of next),
     the index at the boundary should be the second segment.
     """
@@ -792,9 +792,9 @@ def test_angled_raster_scan_with_both_offsets():
 
 def test_angled_raster_scan_positive_domain_offset():
     """Test angled raster scan with positive domain_offset.
-    
-    Positive domain_offset extends the intersection boundaries beyond the 
-    specified x_bounds and y_bounds, making scans longer and potentially 
+
+    Positive domain_offset extends the intersection boundaries beyond the
+    specified x_bounds and y_bounds, making scans longer and potentially
     increasing the number of scans.
     """
     # Test at 0 degrees (horizontal scans)
@@ -818,7 +818,7 @@ def test_angled_raster_scan_positive_domain_offset():
     # x_max = 0.01 + 0.002 = 0.012
     assert_allclose(path.start_positions[0][0], -0.002, atol=1e-10)
     assert_allclose(path.end_positions[0][0], 0.012, atol=1e-10)
-    
+
     # Y position should be at y_min (unaffected by domain_offset for 0° scans)
     # Actually, for the first scan at angle=0, it should be at the minimum y projection
     # which would be y_bound_low (0.0) since that's what determines hatch positions
@@ -848,9 +848,9 @@ def test_angled_raster_scan_positive_domain_offset():
 
 def test_angled_raster_scan_negative_domain_offset():
     """Test angled raster scan with negative domain_offset.
-    
-    Negative domain_offset shrinks the intersection boundaries, making scans 
-    shorter and potentially reducing the number of scans (since the effective 
+
+    Negative domain_offset shrinks the intersection boundaries, making scans
+    shorter and potentially reducing the number of scans (since the effective
     domain is smaller).
     """
     # Test at 0 degrees (horizontal scans) with bidirectional=False for predictable positions
@@ -862,7 +862,7 @@ def test_angled_raster_scan_negative_domain_offset():
         velocity=0.5,
         power=300,
         domain_offset=-0.002,  # Shrink 2mm inside bounds
-        bidirectional=False,    # All scans go left-to-right
+        bidirectional=False,  # All scans go left-to-right
     )
 
     # With negative domain_offset, the effective domain is smaller
@@ -877,10 +877,10 @@ def test_angled_raster_scan_negative_domain_offset():
     # x_min = 0.002, x_max = 0.008
     assert_allclose(path.start_positions[0][0], 0.002, atol=1e-10)
     assert_allclose(path.end_positions[0][0], 0.008, atol=1e-10)
-    
+
     # Y position should be at the shrunk y_min = 0.002
     assert_allclose(path.start_positions[0][1], 0.002, atol=1e-10)
-    
+
     # Second scan should also go left-to-right at y=0.004
     assert_allclose(path.start_positions[1][0], 0.002, atol=1e-10)
     assert_allclose(path.end_positions[1][0], 0.008, atol=1e-10)
@@ -913,7 +913,7 @@ def test_angled_raster_scan_negative_domain_offset():
 
 def test_angled_raster_scan_domain_offset_with_start_end_offsets():
     """Test that domain_offset works correctly with start_offset and end_offset.
-    
+
     domain_offset affects the intersection boundaries (where scans intersect the domain),
     while start_offset and end_offset extend individual scans beyond their intersection points.
     These should work independently and compound their effects.
@@ -925,9 +925,9 @@ def test_angled_raster_scan_domain_offset_with_start_end_offsets():
         y_bounds=(0.0, 0.01),
         velocity=0.5,
         power=300,
-        domain_offset=0.001,   # Extend intersection boundaries by 1mm
-        start_offset=0.001,     # Extend each scan start by 1mm
-        end_offset=0.001,       # Extend each scan end by 1mm
+        domain_offset=0.001,  # Extend intersection boundaries by 1mm
+        start_offset=0.001,  # Extend each scan start by 1mm
+        end_offset=0.001,  # Extend each scan end by 1mm
     )
 
     # Should have 3 scans
@@ -944,9 +944,9 @@ def test_angled_raster_scan_domain_offset_with_start_end_offsets():
 
 def test_angled_raster_scan_large_negative_domain_offset():
     """Test that large negative domain_offset raises error when domain becomes invalid.
-    
-    If domain_offset is so negative that it inverts the domain (x_min >= x_max or 
-    y_min >= y_max), or makes it too small to generate any scans, this should be 
+
+    If domain_offset is so negative that it inverts the domain (x_min >= x_max or
+    y_min >= y_max), or makes it too small to generate any scans, this should be
     handled gracefully.
     """
     # Very large negative offset that makes effective domain too small

@@ -271,9 +271,7 @@ def test_compose_orientations_with_burgers_orientation_relationship_s_dimension(
     cubic_symmetry,
 ):
     euler_angles = [[135.0, 90.0, 324.74]] * 2
-    orientation = Orientation.from_euler_angles(
-        euler_angles, in_degrees=True, dims="s"
-    )
+    orientation = Orientation.from_euler_angles(euler_angles, in_degrees=True, dims="s")
     variants = (cubic_symmetry[:3] @ orientation).reorder("ps")
     alpha_plane = Vector([0, 0, 1])
     beta_planes = np.array(
